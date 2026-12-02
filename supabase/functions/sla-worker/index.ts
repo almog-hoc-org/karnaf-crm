@@ -443,7 +443,12 @@ Deno.serve(async (req) => {
         counters.payment_pending, counters.deal_stalled, counters.meeting_outcome_pending,
       ].join(':'),
       throttleMinutes: 6 * 60,
-      severity: counters.sla_breach_new > 0 || counters.phone_overdue > 0 || counters.handoff_stale > 0 || counters.dispatch_dlq > 0 ? 'error' : 'warn',
+      // A backlog snapshot asks for attention; it is not a failure of the
+      // system. `warn` when something is overdue, `info` otherwise — the
+      // worker's own failure (sla_worker_degraded, below) is the `error`.
+      // The owner's policy (migration 145) sends error+ only, so this
+      // digest stays in the ledger and the /admin/status screen.
+      severity: counters.sla_breach_new > 0 || counters.phone_overdue > 0 || counters.handoff_stale > 0 || counters.dispatch_dlq > 0 ? 'warn' : 'info',
       title: 'מצב SLA — לידים שממתינים',
       lines,
       link: 'https://karnaf-crm.vercel.app/inbox',

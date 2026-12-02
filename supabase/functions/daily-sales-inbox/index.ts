@@ -134,7 +134,8 @@ Deno.serve(async (req) => {
     // channels did, so a morning nobody received read as a morning sent.
     const deliveredVia = Object.entries(delivery.channels).filter(([, c]) => c.ok).map(([n]) => n);
     log.info('daily_inbox_sent', {
-      fn: 'daily-sales-inbox', correlationId, total, critical, byLane, delivered: delivery.delivered, deliveredVia,
+      fn: 'daily-sales-inbox', correlationId, total, critical, byLane,
+      delivered: delivery.delivered, deliveredVia, suppressed: delivery.suppressed,
     });
     await logAutomationRun(supabase, {
       ruleCode: 'b19_daily_recap',
@@ -144,7 +145,9 @@ Deno.serve(async (req) => {
         kind: 'operator_digest', items: total, lanes: byLane,
         delivered: delivery.delivered, channels: deliveredVia,
       }],
-      status: delivery.delivered ? 'success' : 'failed',
+      // A morning the owner's policy silenced (migration 145) is not a
+      // morning that failed to send.
+      status: delivery.suppressed ? 'skipped' : delivery.delivered ? 'success' : 'failed',
       correlationId,
     });
     return jsonResponse(req, { ok: true, delivered: delivery.delivered, total, critical, byLane, correlationId });

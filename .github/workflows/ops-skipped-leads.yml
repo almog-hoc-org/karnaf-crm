@@ -501,9 +501,12 @@ jobs:
 
           # ── 5. Alert channels ────────────────────────────────────────
           q('alert ledger (newest 5)', """
-              select kind, delivered, channel_results, created_at
+              select kind, severity, delivered, suppressed_reason, channel_results, created_at
               from operator_alerts order by created_at desc limit 5""",
-            'email.skipped=no_alert_email_from until ALERT_EMAIL_FROM is added')
+            'since 145: whatsapp/email skipped=disabled; rows below the floor carry suppressed_reason; telegram ok:true once TELEGRAM_* secrets exist')
+          q('alert policy (crm_config.notifications)', """
+              select config_value, updated_at from crm_config where config_key = 'notifications'""",
+            'proves: channels whatsapp=false email=false telegram=true, minSeverity=error (migration 145)')
 
           # ── 6. Loose ends ────────────────────────────────────────────
           # Privilege model (migration 136). Runs as postgres, which may SET

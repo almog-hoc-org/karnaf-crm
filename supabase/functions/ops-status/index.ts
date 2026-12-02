@@ -19,8 +19,16 @@ import { jsonResponse, preflight } from '../_shared/cors.ts';
 import { getServiceSupabase } from '../_shared/supabase.ts';
 import { AuthError, requireStaff } from '../_shared/auth.ts';
 import { correlationFromRequest, log } from '../_shared/logger.ts';
-import { alertChannelStatus } from '../_shared/operator-alert.ts';
+import { activeChannelNames, type AlertChannel, alertChannelStatus, loadNotifications } from '../_shared/operator-alert.ts';
 import { loadEmailChannel } from '../_shared/email-channel.ts';
+
+// What the owner has to add in Supabase → Edge Functions → Secrets when a
+// channel is switched on in crm_config.notifications but cannot send.
+const SECRETS_FOR: Record<AlertChannel, string> = {
+  whatsapp: 'ALERT_WHATSAPP_TO',
+  email: 'RESEND_API_KEY + כתובת שולח/נמען בערוץ המייל',
+  telegram: 'TELEGRAM_BOT_TOKEN + TELEGRAM_ALERT_CHAT_ID',
+};
 
 // Same threshold as operator-digest's watchdog: one quiet day with only the
 // 05:00 summary going out still produces a receipt; two do not.
@@ -49,7 +57,7 @@ Deno.serve(async (req) => {
 
   const [
     lastInbound, lastOutbound, lastWebhook, heartbeats,
-    dlqCount, inbound24h, outbound24h, lastAlerts, pendingQueue, emailCfg, alertsRefused7d,
+    dlqCount, inbound24h, outbound24h, lastAlerts, pendingQueue, emailCfg, alertsRefused7d, notifications,
   ] = await Promise.all([
     newest(supabase, 'messages', 'created_at', (q) => q.eq('direction', 'inbound')),
     newest(supabase, 'messages', 'created_at', (q) => q.eq('direction', 'outbound')),
@@ -66,10 +74,16 @@ Deno.serve(async (req) => {
     // this round. "delivered: true" in the ledger is a lie for these.
     count(supabase, 'operator_alerts', (q) =>
       q.gte('created_at', sinceDlq).like('channel_results->whatsapp->>receipt', 'failed:%')),
+    loadNotifications(supabase),
   ]);
 
-  const channels = alertChannelStatus(emailCfg);
-  const anyChannel = Object.values(channels).some(Boolean);
+  // Three states per channel: active (secrets + policy), switched off in
+  // crm_config.notifications, or enabled but missing its secrets.
+  const channels = alertChannelStatus(emailCfg, notifications);
+  const active = activeChannelNames(channels);
+  const channelNames = Object.keys(channels) as AlertChannel[];
+  const switchedOff = channelNames.filter((c) => channels[c].configured && !channels[c].enabled);
+  const missingSecrets = channelNames.filter((c) => channels[c].enabled && !channels[c].configured);
 
   // The verdicts are the point: a raw timestamp still requires the reader to
   // know what "normal" looks like.
@@ -96,18 +110,33 @@ Deno.serve(async (req) => {
     });
   }
 
-  if (!anyChannel) {
+  if (active.length > 0) {
+    const notes = [`סף חומרה: ${notifications.minSeverity}`];
+    if (switchedOff.length > 0) notes.push(`כבויים בהגדרות: ${switchedOff.join(', ')}`);
+    verdicts.push({
+      key: 'alerts', level: 'ok',
+      text: `ערוצי התראה פעילים: ${active.join(', ')} (${notes.join(' · ')})`,
+    });
+  } else if (missingSecrets.length > 0) {
+    verdicts.push({
+      key: 'alerts', level: 'error',
+      text: `הערוץ ${missingSecrets.join(', ')} מופעל בהגדרות אבל הסודות שלו חסרים (${
+        missingSecrets.map((c) => SECRETS_FOR[c]).join('; ')
+      }) — אף התראה לא תישלח עד שיתווספו`,
+    });
+  } else if (channelNames.every((c) => !channels[c].enabled)) {
+    verdicts.push({
+      key: 'alerts', level: 'warn',
+      text: 'כל ערוצי ההתראה כבויים בהגדרות (crm_config.notifications) — ההתראות נרשמות במסך הזה בלבד',
+    });
+  } else {
     verdicts.push({
       key: 'alerts', level: 'error',
       text: 'לא מוגדר אף ערוץ התראה — המערכת לא תוכל להודיע לך על כלום',
     });
-  } else {
-    verdicts.push({
-      key: 'alerts', level: 'ok',
-      text: `ערוצי התראה פעילים: ${Object.entries(channels).filter(([, on]) => on).map(([n]) => n).join(', ')}`,
-    });
   }
-  if ((alertsRefused7d ?? 0) > 0) {
+  // Historical refusals matter only while WhatsApp may still be used.
+  if (channels.whatsapp.enabled && (alertsRefused7d ?? 0) > 0) {
     verdicts.push({
       key: 'alerts_whatsapp_refused', level: 'warn',
       text: `${alertsRefused7d} התראות וואטסאפ ב-${DLQ_WINDOW_DAYS} הימים האחרונים התקבלו ע"י מטא ואז נדחו (לרוב 131049: תבנית ההתראה מסווגת שיווקית). הפתרון: תבנית UTILITY ייעודית להתראות — ראו המדריך לבעלים.`,
@@ -133,7 +162,7 @@ Deno.serve(async (req) => {
       inbound24h,
       outbound24h,
     },
-    alerts: { channels, recent: lastAlerts, whatsappRefused7d: alertsRefused7d },
+    alerts: { channels, minSeverity: notifications.minSeverity, recent: lastAlerts, whatsappRefused7d: alertsRefused7d },
     workers: heartbeats,
     queue: { pending: pendingQueue, dlq: dlqCount, dlqWindowDays: DLQ_WINDOW_DAYS },
     correlationId,
@@ -190,7 +219,7 @@ async function listHeartbeats(supabase: ReturnType<typeof getServiceSupabase>) {
 async function recentAlerts(supabase: ReturnType<typeof getServiceSupabase>) {
   const { data, error } = await supabase
     .from('operator_alerts')
-    .select('kind, title, delivered, channel_results, created_at')
+    .select('kind, title, severity, delivered, suppressed_reason, channel_results, created_at')
     .order('created_at', { ascending: false })
     .limit(10);
   if (error) return null;

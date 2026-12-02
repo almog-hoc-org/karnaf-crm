@@ -245,7 +245,7 @@ set local role service_role;
 do $$
 declare
   a public.leads; b public.leads;
-  ca uuid; cb uuid; w uuid; n int; v text; t0 timestamptz; fk record;
+  ca uuid; cb uuid; w uuid; n int; v text; t0 timestamptz; fk record; j jsonb;
 begin
   -- awaiting_reply (139) follows the inbound/outbound timestamps.
   select * into a from public.upsert_lead_smart('+972500009921', null, 'surv', 'landing_page', 'form', '{}'::jsonb);
@@ -370,6 +370,25 @@ begin
   if not exists (select 1 from public.webhook_rate_limit where bucket_key = 'smoke:fresh') then
     raise exception 'fresh rate-limit bucket was purged';
   end if;
+
+  -- 145: the owner's alert policy lives in the database, not in the secrets:
+  -- WhatsApp and email off, Telegram on, failures only. The merge must keep
+  -- the perInboundTelegram value migration 117 seeded.
+  select config_value into j from public.crm_config where config_key = 'notifications';
+  if j is null then raise exception 'crm_config.notifications missing after 145'; end if;
+  if coalesce(j #>> '{channels,whatsapp}', '') <> 'false'
+     or coalesce(j #>> '{channels,email}', '') <> 'false'
+     or coalesce(j #>> '{channels,telegram}', '') <> 'true' then
+    raise exception 'alert channels after 145 are %, expected whatsapp/email off and telegram on', j -> 'channels';
+  end if;
+  if coalesce(j ->> 'minSeverity', '') not in ('info', 'warn', 'error', 'critical') then
+    raise exception 'minSeverity after 145 is % (not a known severity)', j ->> 'minSeverity';
+  end if;
+  if (j ->> 'perInboundTelegram') is distinct from 'true' then
+    raise exception 'perInboundTelegram lost by 145 (now %)', j ->> 'perInboundTelegram';
+  end if;
+  insert into public.operator_alerts (kind, dedupe_key, severity, title, suppressed_reason)
+    values ('smoke', 'smoke:145', 'info', 'smoke', 'below_min_severity');
 end $$;
 select 'reliability ok' as result;
 rollback;

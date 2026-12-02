@@ -8,7 +8,7 @@ import { env } from '../_shared/env.ts';
 import { runMatchingRules } from '../_shared/automation-engine.ts';
 import { buildLeadContext } from '../_shared/event-context.ts';
 import { ensureProgramMember } from '../_shared/member-service.ts';
-import { alertChannelStatus, notifyOperator } from '../_shared/operator-alert.ts';
+import { activeChannelNames, alertChannelStatus, loadNotifications, notifyOperator } from '../_shared/operator-alert.ts';
 import { loadEmailChannel } from '../_shared/email-channel.ts';
 
 type ActionName =
@@ -271,7 +271,16 @@ Deno.serve(async (req) => {
   // — a question nobody could answer before, which is how ten alert call
   // sites stayed silent no-ops in production without anyone noticing.
   if (action === 'test_alert_channels') {
-    const configured = alertChannelStatus(await loadEmailChannel(supabase).catch(() => null));
+    const [emailCfg, notifications] = await Promise.all([
+      loadEmailChannel(supabase).catch(() => null),
+      loadNotifications(supabase),
+    ]);
+    const status = alertChannelStatus(emailCfg, notifications);
+    // `configured` keeps its pre-145 boolean shape (the runbook shows it);
+    // `enabled` is the policy switch, `active` the intersection.
+    const configured = Object.fromEntries(Object.entries(status).map(([name, s]) => [name, s.configured]));
+    const enabled = Object.fromEntries(Object.entries(status).map(([name, s]) => [name, s.enabled]));
+    const active = activeChannelNames(status);
     const result = await notifyOperator(supabase, {
       kind: 'selftest',
       dedupeKey: `selftest:${correlationId}`,
@@ -280,7 +289,7 @@ Deno.serve(async (req) => {
       title: 'בדיקת ערוצי התראה — קרנף CRM',
       lines: [
         'זו הודעת בדיקה. אם קיבלת אותה, הערוץ הזה עובד.',
-        `ערוצים מוגדרים: ${Object.entries(configured).filter(([, on]) => on).map(([n]) => n).join(', ') || 'אף אחד'}`,
+        `ערוצים פעילים: ${active.join(', ') || 'אף אחד'}`,
         `נשלח על ידי: ${staff.role}`,
       ],
       link: 'https://karnaf-crm.vercel.app/inbox',
@@ -288,7 +297,8 @@ Deno.serve(async (req) => {
     });
     log.info('admin_action', { fn: 'admin-actions', correlationId, userId: staff.userId, action });
     return jsonResponse(req, {
-      ok: true, action, configured, delivered: result.delivered, channels: result.channels,
+      ok: true, action, configured, enabled, active, minSeverity: notifications.minSeverity,
+      delivered: result.delivered, suppressed: result.suppressed, channels: result.channels,
     });
   }
 

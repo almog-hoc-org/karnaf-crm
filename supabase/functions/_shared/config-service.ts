@@ -2,6 +2,7 @@ import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.117.
 import type { AiRuntimeConfig } from './ai-contract.ts';
 import { DEFAULT_SAFETY_NET, resolveSafetyNet, type SafetyNetConfig } from './generic-ack.ts';
 import { DEFAULT_MESSAGING, resolveMessaging, type MessagingConfig } from './opt-out.ts';
+import { DEFAULT_NOTIFICATIONS, type NotificationsConfig, resolveNotifications } from './alert-policy.ts';
 
 export interface RuntimeConfig extends AiRuntimeConfig {
   slaThresholds: {
@@ -27,12 +28,10 @@ export interface RuntimeConfig extends AiRuntimeConfig {
   // working the inbox. Documented in docs/runbooks/ai-quota-exhausted.md,
   // which pointed at a config key nothing actually read until now.
   aiEnabledChannels: string[];
-  notifications: {
-    // Telegram alert the moment a human-owned lead writes (throttled
-    // per-lead). Seeded ON in migration 117; the operator can flip the
-    // crm_config row off.
-    perInboundTelegram: boolean;
-  };
+  // Operator alerts: perInboundTelegram (alert the moment a human-owned
+  // lead writes; seeded ON in migration 117), which channels may fire and
+  // the severity floor (migration 145). See _shared/alert-policy.ts.
+  notifications: NotificationsConfig;
   // Opt-out keywords, the footer on every outgoing marketing text and the
   // confirmation sent back (חוק הספאם). Seeded in migration 128.
   messaging: MessagingConfig;
@@ -57,7 +56,7 @@ const DEFAULT: RuntimeConfig = {
   reengagement: { enabled: false, checkinDays: 7, reactivationDays: 60, templateName: '' },
   safetyNet: DEFAULT_SAFETY_NET,
   aiEnabledChannels: ['whatsapp', 'instagram'],
-  notifications: { perInboundTelegram: false },
+  notifications: DEFAULT_NOTIFICATIONS,
   messaging: DEFAULT_MESSAGING,
 };
 
@@ -74,7 +73,7 @@ export async function getRuntimeConfig(supabase: SupabaseClient): Promise<Runtim
     activeHours: get('active_hours', DEFAULT.activeHours),
     followUpDelays: get('follow_up_delays', DEFAULT.followUpDelays),
     slaThresholds: get('sla_thresholds', DEFAULT.slaThresholds),
-    notifications: get('notifications', DEFAULT.notifications),
+    notifications: resolveNotifications(map.get('notifications')),
     product: get('product', DEFAULT.product),
     forbiddenClaims: get('forbidden_claims', DEFAULT.forbiddenClaims),
     ai: get('ai_runtime', DEFAULT.ai),

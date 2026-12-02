@@ -8,6 +8,14 @@
 // were silent no-ops. Nothing in the system noticed. The owner's report was
 // "אפס התראות", and the code agreed with him.
 //
+// Which channels may fire, and from which severity, is decided by the
+// database row crm_config.notifications (alert-policy.ts, migration 145),
+// not by which secrets exist. The owner switched WhatsApp and email off on
+// 28.11 and kept Telegram for error/critical only; a secret only makes a
+// channel *possible*. Every alert, sent or silenced, is still recorded in
+// operator_alerts, and a silenced one counts for the throttle and the
+// digest watermark exactly like a sent one (suppressed_reason).
+//
 // Env (all optional; each channel is independently skipped when unset):
 //   ALERT_WHATSAPP_TO  — international digits, no plus, e.g. 972559966175
 //   RESEND_API_KEY     — from resend.com/api-keys, "Sending access"
@@ -28,8 +36,13 @@ import { sendWhatsAppTemplate, sendWhatsAppText } from './whatsapp-provider.ts';
 import { isFreeformAllowed } from './conversation-window.ts';
 import { normalizeIsraeliPhone, toWhatsAppPhone } from './phone.ts';
 import { type EmailChannelConfig, formatFromAddress, loadEmailChannel } from './email-channel.ts';
+import {
+  ALERT_CHANNELS, type AlertChannel, DEFAULT_NOTIFICATIONS, decideAlertPolicy,
+  type NotificationsConfig, resolveNotifications, skippedByPolicy, type SuppressedReason,
+} from './alert-policy.ts';
 
 export type { AlertSeverity };
+export type { AlertChannel, NotificationsConfig, SuppressedReason };
 
 export interface OperatorAlert {
   /** Coarse family, used for the digest watermark and the ops view. */
@@ -67,6 +80,8 @@ export interface ChannelResult {
 export interface OperatorAlertResult {
   delivered: boolean;
   throttled: boolean;
+  /** Set when the owner's policy, not a provider, kept the alert from going out. */
+  suppressed: SuppressedReason | null;
   channels: Record<string, ChannelResult>;
 }
 
@@ -83,13 +98,52 @@ function emailAlertAddresses(cfg: EmailChannelConfig | null): { to: string; from
   return { to, from };
 }
 
-export function alertChannelStatus(cfg: EmailChannelConfig | null = null): Record<string, boolean> {
+export interface ChannelStatus {
+  /** The secrets this channel needs exist. */
+  configured: boolean;
+  /** crm_config.notifications lets it fire. */
+  enabled: boolean;
+}
+
+/** Per channel: can it send (secrets) and may it send (policy)? Used by ops-status and the self-test. */
+export function alertChannelStatus(
+  cfg: EmailChannelConfig | null = null,
+  notifications: NotificationsConfig = DEFAULT_NOTIFICATIONS,
+): Record<AlertChannel, ChannelStatus> {
   const email = emailAlertAddresses(cfg);
-  return {
+  const configured: Record<AlertChannel, boolean> = {
     whatsapp: Boolean(optional('ALERT_WHATSAPP_TO')),
     email: Boolean(optional('RESEND_API_KEY') && email.to && email.from),
     telegram: Boolean(optional('TELEGRAM_BOT_TOKEN') && optional('TELEGRAM_ALERT_CHAT_ID')),
   };
+  const status = {} as Record<AlertChannel, ChannelStatus>;
+  for (const channel of ALERT_CHANNELS) {
+    status[channel] = { configured: configured[channel], enabled: notifications.channels[channel] };
+  }
+  return status;
+}
+
+/** Channels that both can and may send. */
+export function activeChannelNames(status: Record<AlertChannel, ChannelStatus>): AlertChannel[] {
+  return ALERT_CHANNELS.filter((channel) => status[channel].configured && status[channel].enabled);
+}
+
+/**
+ * The owner's policy row. Fails open to the defaults (every channel, every
+ * severity) for the same reason the throttle check does: a config read
+ * failure is a database problem, and a duplicate alert is cheaper than a
+ * lost one. Switching that to fail-closed is this one function.
+ */
+export async function loadNotifications(supabase: SupabaseClient): Promise<NotificationsConfig> {
+  try {
+    const { data, error } = await supabase
+      .from('crm_config').select('config_value').eq('config_key', 'notifications').maybeSingle();
+    if (error) throw error;
+    return resolveNotifications(data?.config_value);
+  } catch (err) {
+    log.warn('operator_alert_policy_read_failed', { fn: 'operator-alert', err: String(err) });
+    return resolveNotifications(null);
+  }
 }
 
 /**
@@ -103,7 +157,7 @@ export async function notifyOperator(
   const throttleMinutes = alert.throttleMinutes ?? DEFAULT_THROTTLE_MINUTES;
   try {
     if (throttleMinutes > 0 && await isThrottled(supabase, alert.dedupeKey, throttleMinutes)) {
-      return { delivered: false, throttled: true, channels: {} };
+      return { delivered: false, throttled: true, suppressed: null, channels: {} };
     }
   } catch (err) {
     // A throttle-table failure must not silence the alert — err towards
@@ -116,20 +170,31 @@ export async function notifyOperator(
   const body = composeBody(alert);
   const oneLine = composeOneLine(alert);
 
-  // The email channel config supplies the fallback sender/recipient; a
-  // failure to read it must not stop the other channels.
-  const emailCfg = await loadEmailChannel(supabase).catch(() => null);
+  // The email channel config supplies the fallback sender/recipient and the
+  // notifications row says which channels may fire at all. A failure to
+  // read either must not stop the rest (both fall back to "send").
+  const [emailCfg, notifications] = await Promise.all([
+    loadEmailChannel(supabase).catch(() => null),
+    loadNotifications(supabase),
+  ]);
+  const policy = decideAlertPolicy({ kind: alert.kind, severity: alert.severity, config: notifications });
+  const heldBack = (): ChannelResult => ({ ok: false, skipped: skippedByPolicy(policy) });
 
   const [whatsapp, email, telegram] = await Promise.all([
-    sendWhatsAppAlert(supabase, alert, oneLine),
-    sendEmailAlert(alert, body, emailCfg),
-    sendTelegramAlert(alert),
+    policy.channels.whatsapp ? sendWhatsAppAlert(supabase, alert, oneLine) : heldBack(),
+    policy.channels.email ? sendEmailAlert(alert, body, emailCfg) : heldBack(),
+    policy.channels.telegram ? sendTelegramAlert(alert) : heldBack(),
   ]);
 
   const channels: Record<string, ChannelResult> = { whatsapp, email, telegram };
   const delivered = Object.values(channels).some((c) => c.ok);
 
-  if (!delivered) {
+  if (policy.suppressed) {
+    log.info('operator_alert_suppressed', {
+      fn: 'operator-alert', kind: alert.kind, dedupeKey: alert.dedupeKey, severity: alert.severity,
+      reason: policy.suppressed, minSeverity: notifications.minSeverity, correlationId: alert.correlationId,
+    });
+  } else if (!delivered) {
     log.warn('operator_alert_undelivered', {
       fn: 'operator-alert', kind: alert.kind, dedupeKey: alert.dedupeKey,
       correlationId: alert.correlationId, channels,
@@ -145,6 +210,7 @@ export async function notifyOperator(
       body,
       channel_results: channels,
       delivered,
+      suppressed_reason: policy.suppressed,
       correlation_id: alert.correlationId ?? null,
     });
   } catch (err) {
@@ -153,7 +219,7 @@ export async function notifyOperator(
     });
   }
 
-  return { delivered, throttled: false, channels };
+  return { delivered, throttled: false, suppressed: policy.suppressed, channels };
 }
 
 async function isThrottled(
@@ -166,7 +232,9 @@ async function isThrottled(
     .from('operator_alerts')
     .select('id')
     .eq('dedupe_key', dedupeKey)
-    .eq('delivered', true)
+    // A row the policy silenced counts as handled, or a silenced alert
+    // would be re-composed on every worker tick (migration 145).
+    .or('delivered.eq.true,suppressed_reason.not.is.null')
     .gte('created_at', since)
     .limit(1)
     .maybeSingle();
@@ -175,9 +243,10 @@ async function isThrottled(
 }
 
 /**
- * Timestamp of the last alert of a kind that actually went out. The hourly
- * digest uses it as its watermark so it can report "what changed since you
- * last heard from me" instead of restating the whole backlog.
+ * Timestamp of the last alert of a kind that went out — or that the policy
+ * deliberately silenced, which the reader could have seen in /admin/status.
+ * The hourly digest uses it as its watermark so it can report "what changed
+ * since you last heard from me" instead of restating the whole backlog.
  */
 export async function lastAlertAt(
   supabase: SupabaseClient,
@@ -187,7 +256,7 @@ export async function lastAlertAt(
     .from('operator_alerts')
     .select('created_at')
     .eq('kind', kind)
-    .eq('delivered', true)
+    .or('delivered.eq.true,suppressed_reason.not.is.null')
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle();

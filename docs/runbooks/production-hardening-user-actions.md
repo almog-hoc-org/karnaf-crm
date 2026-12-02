@@ -154,7 +154,7 @@ supabase functions deploy healthz webhook-replay pii-export pii-delete \
 
 | Feature | Env vars | Effect |
 |---|---|---|
-| Telegram alerts | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALERT_CHAT_ID` | sla-worker pushes SLA breach digests |
+| Telegram alerts | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALERT_CHAT_ID` | every operator alert (`_shared/operator-alert.ts`) at or above `crm_config.notifications.minSeverity`; the only channel enabled since migration 145 (`docs/runbooks/operator-alerts-setup.md`) |
 | Uptime monitor | external (BetterUptime) | Probes `/api/healthz?deep=1` every 1 min |
 
 ## External Meta/Google blockers (carried over)
