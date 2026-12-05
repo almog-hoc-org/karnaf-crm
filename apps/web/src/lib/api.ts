@@ -302,9 +302,15 @@ export interface OpsStatus {
     outbound24h: number | null;
   };
   alerts: {
-    channels: Record<string, boolean>;
+    // configured = the secrets exist; enabled = crm_config.notifications
+    // lets the channel fire (migration 145). An ops-status older than the
+    // web build answers with a plain boolean, which the chips still read.
+    channels: Record<string, { configured: boolean; enabled: boolean } | boolean>;
+    minSeverity?: string;
     recent: Array<{
       kind: string; title: string; delivered: boolean;
+      severity?: string;
+      suppressed_reason?: string | null;
       channel_results: Record<string, { ok: boolean; skipped?: string; detail?: string }>;
       created_at: string;
     }> | null;
@@ -319,7 +325,8 @@ export async function fetchOpsStatus() {
 
 export async function postTestAlertChannels() {
   return postJson<{
-    ok: true; configured: Record<string, boolean>; delivered: boolean;
+    ok: true; configured: Record<string, boolean>; enabled?: Record<string, boolean>; active?: string[];
+    minSeverity?: string; delivered: boolean; suppressed?: string | null;
     channels: Record<string, { ok: boolean; skipped?: string; detail?: string }>;
   }>('/admin-actions', { action: 'test_alert_channels' });
 }

@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { fetchOpsStatus, postTestAlertChannels } from '@/lib/api';
+import { alertRowIcon, describeChannel, describeChannelResult, describeTestOutcome } from '@/lib/alert-channels';
 import { formatDateTime, formatRelative } from '@/lib/format';
 import { useDocumentTitle } from '@/lib/useDocumentTitle';
 import { useToast } from '@/components/Toast';
@@ -40,12 +41,8 @@ export function OpsStatusPage() {
   const test = useMutation({
     mutationFn: postTestAlertChannels,
     onSuccess: (r) => {
-      const ok = Object.entries(r.channels).filter(([, c]) => c.ok).map(([n]) => CHANNEL_LABELS[n] ?? n);
-      toast[r.delivered ? 'success' : 'error'](
-        r.delivered
-          ? `נשלחה בדיקה בהצלחה אל: ${ok.join(', ')}`
-          : 'אף ערוץ לא קיבל את הודעת הבדיקה — בדוק את הסודות',
-      );
+      const outcome = describeTestOutcome(r, CHANNEL_LABELS);
+      toast[outcome.ok ? 'success' : 'error'](outcome.text);
       void q.refetch();
     },
     onError: (err) => toast.error((err as Error).message),
@@ -108,15 +105,21 @@ export function OpsStatusPage() {
           </button>
         </div>
         <ul className="mt-2 flex flex-wrap gap-2 text-sm">
-          {Object.entries(s.alerts.channels).map(([name, on]) => (
-            <li
-              key={name}
-              className={`rounded-full px-3 py-1 ring-1 ring-inset ${on ? 'kf-tone-success' : 'kf-tone-neutral'}`}
-            >
-              {on ? '✅' : '⚪'} {CHANNEL_LABELS[name] ?? name}
-            </li>
-          ))}
+          {Object.entries(s.alerts.channels).map(([name, status]) => {
+            const view = describeChannel(status);
+            return (
+              <li key={name} className={`rounded-full px-3 py-1 ring-1 ring-inset ${view.tone}`}>
+                {view.icon} {CHANNEL_LABELS[name] ?? name} · {view.label}
+              </li>
+            );
+          })}
         </ul>
+        {s.alerts.minSeverity && s.alerts.minSeverity !== 'info' ? (
+          <p className="mt-2 text-xs text-slate-500">
+            נשלחות רק התראות ברמת {s.alerts.minSeverity} ומעלה; השאר נרשמות כאן בלבד (⏸). 📭 = התראה
+            שעברה את הסף ולא היה לה ערוץ מוגדר.
+          </p>
+        ) : null}
 
         {s.alerts.recent && s.alerts.recent.length > 0 ? (
           <>
@@ -124,12 +127,12 @@ export function OpsStatusPage() {
             <ul className="mt-1 divide-y divide-slate-100 text-sm">
               {s.alerts.recent.map((a, i) => (
                 <li key={`${a.created_at}-${i}`} className="flex flex-wrap items-baseline gap-2 py-1.5">
-                  <span aria-hidden="true">{a.delivered ? '✅' : '❌'}</span>
+                  <span aria-hidden="true">{alertRowIcon(a)}</span>
                   <span className="font-medium text-slate-800">{a.title}</span>
                   <span className="text-xs text-slate-500">{formatRelative(a.created_at)}</span>
                   <span className="text-xs text-slate-400">
                     {Object.entries(a.channel_results ?? {})
-                      .map(([n, r]) => `${CHANNEL_LABELS[n] ?? n}: ${r.ok ? 'נשלח' : r.skipped ?? 'נכשל'}`)
+                      .map(([n, r]) => `${CHANNEL_LABELS[n] ?? n}: ${describeChannelResult(r)}`)
                       .join(' · ')}
                   </span>
                 </li>

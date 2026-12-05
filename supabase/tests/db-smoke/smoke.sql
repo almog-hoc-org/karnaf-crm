@@ -245,7 +245,7 @@ set local role service_role;
 do $$
 declare
   a public.leads; b public.leads;
-  ca uuid; cb uuid; w uuid; n int; v text; t0 timestamptz; fk record;
+  ca uuid; cb uuid; w uuid; n int; v text; t0 timestamptz; fk record; j jsonb;
 begin
   -- awaiting_reply (139) follows the inbound/outbound timestamps.
   select * into a from public.upsert_lead_smart('+972500009921', null, 'surv', 'landing_page', 'form', '{}'::jsonb);
@@ -370,6 +370,54 @@ begin
   if not exists (select 1 from public.webhook_rate_limit where bucket_key = 'smoke:fresh') then
     raise exception 'fresh rate-limit bucket was purged';
   end if;
+
+  -- 145: the owner's alert policy lives in the database, not in the secrets:
+  -- WhatsApp and email off, Telegram on, failures only. The merge must keep
+  -- the perInboundTelegram value migration 117 seeded.
+  select config_value into j from public.crm_config where config_key = 'notifications';
+  if j is null then raise exception 'crm_config.notifications missing after 145'; end if;
+  if coalesce(j #>> '{channels,whatsapp}', '') <> 'false'
+     or coalesce(j #>> '{channels,email}', '') <> 'false'
+     or coalesce(j #>> '{channels,telegram}', '') <> 'true' then
+    raise exception 'alert channels after 145 are %, expected whatsapp/email off and telegram on', j -> 'channels';
+  end if;
+  -- Exactly 'error': the owner chose failures only. A migration that changes
+  -- the floor changes this line with it.
+  if (j ->> 'minSeverity') is distinct from 'error' then
+    raise exception 'minSeverity after 145 is %, expected error (failures only)', j ->> 'minSeverity';
+  end if;
+  if (j ->> 'perInboundTelegram') is distinct from 'true' then
+    raise exception 'perInboundTelegram lost by 145 (now %)', j ->> 'perInboundTelegram';
+  end if;
+  insert into public.operator_alerts (kind, dedupe_key, severity, title, suppressed_reason)
+    values ('smoke', 'smoke:145', 'info', 'smoke', 'below_min_severity');
 end $$;
 select 'reliability ok' as result;
+rollback;
+
+-- ── 145 merges, it does not overwrite ──────────────────────────────────
+-- The block above cannot tell a merge from an overwrite (117 seeds
+-- perInboundTelegram = true and 145's literal is true as well). Switch the
+-- flag off the way an operator would, apply 145 again, and it must stay off.
+begin;
+update public.crm_config
+   set config_value = jsonb_set(config_value, '{perInboundTelegram}', 'false')
+ where config_key = 'notifications';
+\ir ../../migrations/145_alert_policy_telegram_only.sql
+do $$
+declare
+  j jsonb;
+begin
+  select config_value into j from public.crm_config where config_key = 'notifications';
+  if (j ->> 'perInboundTelegram') is distinct from 'false' then
+    raise exception '145 overwrote perInboundTelegram (now %); the upsert must merge', j ->> 'perInboundTelegram';
+  end if;
+  if (j #>> '{channels,whatsapp}') is distinct from 'false'
+     or (j #>> '{channels,email}') is distinct from 'false'
+     or (j #>> '{channels,telegram}') is distinct from 'true'
+     or (j ->> 'minSeverity') is distinct from 'error' then
+    raise exception '145 applied twice left %', j;
+  end if;
+end $$;
+select 'alert policy merge ok' as result;
 rollback;
