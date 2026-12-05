@@ -188,9 +188,16 @@ jobs:
               print(f'Applied {fname}')
           PYEOF
 
+      # `latest` is resolved through the GitHub API. Without a token that
+      # call shares the runner IP's unauthenticated quota and fails with
+      # "rate limit exceeded" — which stopped the deploy of 5.12 after the
+      # migration had been applied and before any function was deployed
+      # (and the CI of 24.11 before that). The action takes the workflow's
+      # own token for exactly this.
       - uses: supabase/setup-cli@v1
         with:
           version: latest
+          github-token: ${{ github.token }}
 
       # Deploy every function; supabase/config.toml is the single source
       # of truth for verify_jwt, so a full deploy also heals any drift
