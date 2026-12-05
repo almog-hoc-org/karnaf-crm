@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_NOTIFICATIONS,
   decideAlertPolicy,
+  finalSuppression,
   meetsMinSeverity,
+  notificationsWhenUnreadable,
   resolveNotifications,
   skippedByPolicy,
 } from './alert-policy';
@@ -107,5 +109,55 @@ describe('decideAlertPolicy', () => {
     const d = decideAlertPolicy({ kind: 'x', severity: 'critical', config });
     d.channels.whatsapp = true;
     expect(config.channels.whatsapp).toBe(false);
+  });
+});
+
+// Production right after migration 145: Telegram is the only enabled channel
+// and has no secrets yet. An error-level alert passes the policy, WhatsApp
+// and email answer `disabled`, Telegram answers `no_token`.
+describe('finalSuppression', () => {
+  const config = resolveNotifications(ROW_145);
+  const passed = decideAlertPolicy({ kind: 'ai_watchdog', severity: 'critical', config });
+  const disabled = { ok: false, skipped: 'disabled' };
+
+  it('marks an alert nobody could even attempt, so the throttle counts it', () => {
+    const results = { whatsapp: disabled, email: disabled, telegram: { ok: false, skipped: 'no_token' } };
+    expect(passed.suppressed).toBeNull();
+    expect(finalSuppression(passed, results)).toBe('no_configured_channel');
+  });
+
+  it('leaves a real provider failure unsuppressed, to be retried on the next tick', () => {
+    const results = { whatsapp: disabled, email: disabled, telegram: { ok: false } };
+    expect(finalSuppression(passed, results)).toBeNull();
+    // sendTelegramAlert spreads an undefined `skipped` into the result.
+    const withUndefined = { whatsapp: disabled, email: disabled, telegram: { ok: false, skipped: undefined } };
+    expect(finalSuppression(passed, withUndefined)).toBeNull();
+  });
+
+  it('is null when a channel delivered', () => {
+    const results = { whatsapp: disabled, email: disabled, telegram: { ok: true } };
+    expect(finalSuppression(passed, results)).toBeNull();
+  });
+
+  it("keeps the policy's own reason", () => {
+    const below = decideAlertPolicy({ kind: 'hourly_digest', severity: 'info', config });
+    const skipped = { ok: false, skipped: 'below_min_severity' };
+    expect(finalSuppression(below, { whatsapp: skipped, email: skipped, telegram: skipped })).toBe('below_min_severity');
+  });
+});
+
+describe('notificationsWhenUnreadable', () => {
+  it('never brings WhatsApp or email back when the policy row cannot be read', () => {
+    const cfg = notificationsWhenUnreadable();
+    expect(cfg.channels).toEqual({ whatsapp: false, email: false, telegram: true });
+    expect(cfg.minSeverity).toBe('error');
+    const d = decideAlertPolicy({ kind: 'sla_worker_degraded', severity: 'error', config: cfg });
+    expect(d.channels).toEqual({ whatsapp: false, email: false, telegram: true });
+    expect(decideAlertPolicy({ kind: 'hourly_digest', severity: 'info', config: cfg }).suppressed).toBe('below_min_severity');
+  });
+
+  it('hands out a fresh object each time', () => {
+    notificationsWhenUnreadable().channels.whatsapp = true;
+    expect(notificationsWhenUnreadable().channels.whatsapp).toBe(false);
   });
 });

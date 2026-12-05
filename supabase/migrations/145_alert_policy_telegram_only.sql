@@ -18,16 +18,21 @@
 -- adds TELEGRAM_BOT_TOKEN and TELEGRAM_ALERT_CHAT_ID every alert is only
 -- recorded (visible at /admin/status), which is what he asked for.
 --
--- suppressed_reason marks ledger rows the policy silenced. The throttle and
--- the digest watermark count those rows as "handled" (operator-alert.ts),
--- otherwise a silenced ai_watchdog would write a row every 5 minutes.
+-- suppressed_reason marks ledger rows that were deliberately not sent:
+--   below_min_severity     under the floor
+--   all_channels_disabled  every channel switched off in the row
+--   no_configured_channel  passed the policy, but every enabled channel is
+--                          missing its secrets (Telegram today)
+-- The throttle and the digest watermark count those rows as "handled"
+-- (operator-alert.ts); otherwise ai_watchdog, which is error-level and runs
+-- every 5 minutes, would write 288 rows a day for one stuck lead.
 --
 -- To change the policy later: a new migration with jsonb_set on this row.
 -- Never the dashboard (HANDOFF.md).
 
 alter table public.operator_alerts add column if not exists suppressed_reason text;
 comment on column public.operator_alerts.suppressed_reason is
-  'Set when crm_config.notifications silenced the alert: below_min_severity | all_channels_disabled. Counts as handled for throttling and the digest watermark.';
+  'Set when the alert was deliberately not sent: below_min_severity | all_channels_disabled (crm_config.notifications) | no_configured_channel (enabled channels lack secrets). Counts as handled for throttling and the digest watermark.';
 
 insert into public.crm_config (config_key, config_value)
 values ('notifications', jsonb_build_object(

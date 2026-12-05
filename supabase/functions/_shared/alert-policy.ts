@@ -47,7 +47,22 @@ export const DEFAULT_NOTIFICATIONS: Readonly<NotificationsConfig> = {
   minSeverity: 'info',
 };
 
-export type SuppressedReason = 'below_min_severity' | 'all_channels_disabled';
+/**
+ * What applies when the policy row cannot be read at all (a database error,
+ * not a missing row). The quietest reading of the owner's wishes: Telegram,
+ * the one channel he never switched off, and failures only. The moment a
+ * worker raises "my queries are failing" is the moment this read is most
+ * likely to fail too, and that must not bring WhatsApp and email back.
+ */
+export function notificationsWhenUnreadable(): NotificationsConfig {
+  return {
+    perInboundTelegram: false,
+    channels: { whatsapp: false, email: false, telegram: true },
+    minSeverity: 'error',
+  };
+}
+
+export type SuppressedReason = 'below_min_severity' | 'all_channels_disabled' | 'no_configured_channel';
 
 export interface AlertPolicyDecision {
   /** Channels that may be tried for this alert. */
@@ -101,4 +116,23 @@ export function decideAlertPolicy(
 /** The `skipped` value a channel result carries when policy, not a missing secret, held it back. */
 export function skippedByPolicy(decision: AlertPolicyDecision): 'below_min_severity' | 'disabled' {
   return decision.suppressed === 'below_min_severity' ? 'below_min_severity' : 'disabled';
+}
+
+/**
+ * The reason recorded on the ledger row. Beyond the policy's own verdict, an
+ * alert that no channel even attempted — every enabled channel is missing
+ * its secrets — is `no_configured_channel`: there was nowhere to send it,
+ * and composing it again on the next worker tick would not change that. It
+ * counts as handled for the throttle, or ai_watchdog (every 5 minutes)
+ * would write 288 rows a day until the Telegram secrets exist. A channel
+ * that tried and failed carries no `skipped`; that is a real failure, stays
+ * unsuppressed and is retried on the next tick as before.
+ */
+export function finalSuppression(
+  decision: AlertPolicyDecision,
+  results: Record<string, { ok: boolean; skipped?: string }>,
+): SuppressedReason | null {
+  if (decision.suppressed) return decision.suppressed;
+  const attempted = Object.values(results).some((result) => result.ok || !result.skipped);
+  return attempted ? null : 'no_configured_channel';
 }

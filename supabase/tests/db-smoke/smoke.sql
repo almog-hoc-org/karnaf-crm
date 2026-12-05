@@ -381,8 +381,10 @@ begin
      or coalesce(j #>> '{channels,telegram}', '') <> 'true' then
     raise exception 'alert channels after 145 are %, expected whatsapp/email off and telegram on', j -> 'channels';
   end if;
-  if coalesce(j ->> 'minSeverity', '') not in ('info', 'warn', 'error', 'critical') then
-    raise exception 'minSeverity after 145 is % (not a known severity)', j ->> 'minSeverity';
+  -- Exactly 'error': the owner chose failures only. A migration that changes
+  -- the floor changes this line with it.
+  if (j ->> 'minSeverity') is distinct from 'error' then
+    raise exception 'minSeverity after 145 is %, expected error (failures only)', j ->> 'minSeverity';
   end if;
   if (j ->> 'perInboundTelegram') is distinct from 'true' then
     raise exception 'perInboundTelegram lost by 145 (now %)', j ->> 'perInboundTelegram';
@@ -391,4 +393,31 @@ begin
     values ('smoke', 'smoke:145', 'info', 'smoke', 'below_min_severity');
 end $$;
 select 'reliability ok' as result;
+rollback;
+
+-- ── 145 merges, it does not overwrite ──────────────────────────────────
+-- The block above cannot tell a merge from an overwrite (117 seeds
+-- perInboundTelegram = true and 145's literal is true as well). Switch the
+-- flag off the way an operator would, apply 145 again, and it must stay off.
+begin;
+update public.crm_config
+   set config_value = jsonb_set(config_value, '{perInboundTelegram}', 'false')
+ where config_key = 'notifications';
+\ir ../../migrations/145_alert_policy_telegram_only.sql
+do $$
+declare
+  j jsonb;
+begin
+  select config_value into j from public.crm_config where config_key = 'notifications';
+  if (j ->> 'perInboundTelegram') is distinct from 'false' then
+    raise exception '145 overwrote perInboundTelegram (now %); the upsert must merge', j ->> 'perInboundTelegram';
+  end if;
+  if (j #>> '{channels,whatsapp}') is distinct from 'false'
+     or (j #>> '{channels,email}') is distinct from 'false'
+     or (j #>> '{channels,telegram}') is distinct from 'true'
+     or (j ->> 'minSeverity') is distinct from 'error' then
+    raise exception '145 applied twice left %', j;
+  end if;
+end $$;
+select 'alert policy merge ok' as result;
 rollback;

@@ -37,8 +37,9 @@ import { isFreeformAllowed } from './conversation-window.ts';
 import { normalizeIsraeliPhone, toWhatsAppPhone } from './phone.ts';
 import { type EmailChannelConfig, formatFromAddress, loadEmailChannel } from './email-channel.ts';
 import {
-  ALERT_CHANNELS, type AlertChannel, DEFAULT_NOTIFICATIONS, decideAlertPolicy,
-  type NotificationsConfig, resolveNotifications, skippedByPolicy, type SuppressedReason,
+  ALERT_CHANNELS, type AlertChannel, DEFAULT_NOTIFICATIONS, decideAlertPolicy, finalSuppression,
+  type NotificationsConfig, notificationsWhenUnreadable, resolveNotifications, skippedByPolicy,
+  type SuppressedReason,
 } from './alert-policy.ts';
 
 export type { AlertSeverity };
@@ -129,10 +130,12 @@ export function activeChannelNames(status: Record<AlertChannel, ChannelStatus>):
 }
 
 /**
- * The owner's policy row. Fails open to the defaults (every channel, every
- * severity) for the same reason the throttle check does: a config read
- * failure is a database problem, and a duplicate alert is cheaper than a
- * lost one. Switching that to fail-closed is this one function.
+ * The owner's policy row. A missing row means the pre-145 defaults. A row
+ * that cannot be READ (a database error) does not: the moment a worker
+ * reports "my queries are failing" is the moment this read fails too, and
+ * falling back to "every channel" then would send to exactly the WhatsApp
+ * and email the owner switched off. It falls back to Telegram, failures
+ * only (notificationsWhenUnreadable).
  */
 export async function loadNotifications(supabase: SupabaseClient): Promise<NotificationsConfig> {
   try {
@@ -142,7 +145,7 @@ export async function loadNotifications(supabase: SupabaseClient): Promise<Notif
     return resolveNotifications(data?.config_value);
   } catch (err) {
     log.warn('operator_alert_policy_read_failed', { fn: 'operator-alert', err: String(err) });
-    return resolveNotifications(null);
+    return notificationsWhenUnreadable();
   }
 }
 
@@ -172,7 +175,8 @@ export async function notifyOperator(
 
   // The email channel config supplies the fallback sender/recipient and the
   // notifications row says which channels may fire at all. A failure to
-  // read either must not stop the rest (both fall back to "send").
+  // read either must not stop the alert (see loadNotifications for what an
+  // unreadable policy falls back to).
   const [emailCfg, notifications] = await Promise.all([
     loadEmailChannel(supabase).catch(() => null),
     loadNotifications(supabase),
@@ -188,11 +192,20 @@ export async function notifyOperator(
 
   const channels: Record<string, ChannelResult> = { whatsapp, email, telegram };
   const delivered = Object.values(channels).some((c) => c.ok);
+  // The policy's verdict, or `no_configured_channel` when every enabled
+  // channel is missing its secrets and nothing was even attempted.
+  const suppressed = finalSuppression(policy, channels);
 
-  if (policy.suppressed) {
+  if (suppressed === 'no_configured_channel') {
+    // An alert that mattered enough to pass the floor and had nowhere to go.
+    log.warn('operator_alert_no_configured_channel', {
+      fn: 'operator-alert', kind: alert.kind, dedupeKey: alert.dedupeKey, severity: alert.severity,
+      correlationId: alert.correlationId, channels,
+    });
+  } else if (suppressed) {
     log.info('operator_alert_suppressed', {
       fn: 'operator-alert', kind: alert.kind, dedupeKey: alert.dedupeKey, severity: alert.severity,
-      reason: policy.suppressed, minSeverity: notifications.minSeverity, correlationId: alert.correlationId,
+      reason: suppressed, minSeverity: notifications.minSeverity, correlationId: alert.correlationId,
     });
   } else if (!delivered) {
     log.warn('operator_alert_undelivered', {
@@ -210,7 +223,7 @@ export async function notifyOperator(
       body,
       channel_results: channels,
       delivered,
-      suppressed_reason: policy.suppressed,
+      suppressed_reason: suppressed,
       correlation_id: alert.correlationId ?? null,
     });
   } catch (err) {
@@ -219,7 +232,7 @@ export async function notifyOperator(
     });
   }
 
-  return { delivered, throttled: false, suppressed: policy.suppressed, channels };
+  return { delivered, throttled: false, suppressed, channels };
 }
 
 async function isThrottled(

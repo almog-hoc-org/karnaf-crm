@@ -50,8 +50,45 @@ export function describeChannelResult(result: { ok: boolean; skipped?: string })
   return 'נכשל';
 }
 
-// A row the policy silenced is not a failure: nothing was supposed to go out.
+// A row the policy silenced is not a failure: nothing was supposed to go
+// out (⏸). A row that passed the policy and found no channel with secrets
+// is different — it mattered and had nowhere to go (📭).
 export function alertRowIcon(alert: { delivered: boolean; suppressed_reason?: string | null }): string {
   if (alert.delivered) return '✅';
+  if (alert.suppressed_reason === 'no_configured_channel') return '📭';
   return alert.suppressed_reason ? '⏸' : '❌';
+}
+
+export interface TestAlertOutcome {
+  delivered: boolean;
+  suppressed?: string | null;
+  enabled?: Record<string, boolean>;
+  channels: Record<string, { ok: boolean; skipped?: string; detail?: string }>;
+}
+
+// The toast after "send a test message": which channel got it, or — per
+// channel the policy lets fire — why it did not. A wrong chat id and a
+// missing token need different fixes, so the provider's answer is shown.
+export function describeTestOutcome(
+  r: TestAlertOutcome,
+  labels: Record<string, string> = {},
+): { ok: boolean; text: string } {
+  const name = (channel: string) => labels[channel] ?? channel;
+  if (r.delivered) {
+    const sent = Object.entries(r.channels).filter(([, c]) => c.ok).map(([n]) => name(n));
+    return { ok: true, text: `נשלחה בדיקה בהצלחה אל: ${sent.join(', ')}` };
+  }
+  if (r.suppressed === 'all_channels_disabled') {
+    return { ok: false, text: 'כל ערוצי ההתראה כבויים בהגדרות — הבדיקה נרשמה בלבד' };
+  }
+  const reasons = Object.entries(r.channels)
+    .filter(([n]) => r.enabled?.[n] !== false)
+    .map(([n, c]) => {
+      const detail = !c.skipped && c.detail ? ` (${c.detail.slice(0, 140)})` : '';
+      return `${name(n)}: ${describeChannelResult(c)}${detail}`;
+    });
+  return {
+    ok: false,
+    text: `הודעת הבדיקה לא הגיעה לאף ערוץ — ${reasons.join(' · ') || 'אין ערוץ פעיל'}`,
+  };
 }

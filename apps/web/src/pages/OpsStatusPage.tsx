@@ -1,6 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { fetchOpsStatus, postTestAlertChannels } from '@/lib/api';
-import { alertRowIcon, describeChannel, describeChannelResult } from '@/lib/alert-channels';
+import { alertRowIcon, describeChannel, describeChannelResult, describeTestOutcome } from '@/lib/alert-channels';
 import { formatDateTime, formatRelative } from '@/lib/format';
 import { useDocumentTitle } from '@/lib/useDocumentTitle';
 import { useToast } from '@/components/Toast';
@@ -41,14 +41,8 @@ export function OpsStatusPage() {
   const test = useMutation({
     mutationFn: postTestAlertChannels,
     onSuccess: (r) => {
-      const ok = Object.entries(r.channels).filter(([, c]) => c.ok).map(([n]) => CHANNEL_LABELS[n] ?? n);
-      toast[r.delivered ? 'success' : 'error'](
-        r.delivered
-          ? `נשלחה בדיקה בהצלחה אל: ${ok.join(', ')}`
-          : r.suppressed === 'all_channels_disabled'
-            ? 'כל ערוצי ההתראה כבויים בהגדרות — הבדיקה נרשמה בלבד'
-            : 'אף ערוץ פעיל לא קיבל את הודעת הבדיקה — טלגרם לא מוגדר (חסרים הסודות) או כבוי בהגדרות',
-      );
+      const outcome = describeTestOutcome(r, CHANNEL_LABELS);
+      toast[outcome.ok ? 'success' : 'error'](outcome.text);
       void q.refetch();
     },
     onError: (err) => toast.error((err as Error).message),
@@ -122,7 +116,8 @@ export function OpsStatusPage() {
         </ul>
         {s.alerts.minSeverity && s.alerts.minSeverity !== 'info' ? (
           <p className="mt-2 text-xs text-slate-500">
-            נשלחות רק התראות ברמת {s.alerts.minSeverity} ומעלה; השאר נרשמות כאן בלבד (⏸).
+            נשלחות רק התראות ברמת {s.alerts.minSeverity} ומעלה; השאר נרשמות כאן בלבד (⏸). 📭 = התראה
+            שעברה את הסף ולא היה לה ערוץ מוגדר.
           </p>
         ) : null}
 
